@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Card Scanner</title>
+<style>
+:root{color-scheme:light;--bg:#e6ecf0;--card:#fff;--ink:#14263a;--mute:#56687a;--line:#b9c6d1;--act:#0b6e63}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#0f1a25;--card:#182736;--ink:#e8eff5;--mute:#9db0c1;--line:#34495c;--act:#4cc7b5}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Segoe UI",system-ui,sans-serif}
+main{max-width:640px;margin:auto;padding:16px}
+h1{font:600 28px Georgia,serif;margin:8px 0}
+h2{font-size:18px;margin:24px 0 8px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:4px;padding:14px;margin:10px 0}
+.pick{display:flex;gap:8px;flex-wrap:wrap}
+button,.btn{font:inherit;font-weight:600;padding:10px 14px;border-radius:6px;border:1px solid var(--act);background:var(--act);color:var(--card);cursor:pointer}
+button.alt{background:transparent;color:var(--act)}
+.btn input{position:absolute;opacity:0;width:1px;height:1px}
+.btn:focus-within{outline:3px solid var(--ink)}
+label.f{display:block;color:var(--mute);font-size:14px;margin-top:8px}
+input,textarea{width:100%;font:inherit;padding:8px;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:4px}
+img{max-width:100%;max-height:220px}
+[hidden]{display:none!important}
+.row{overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<main>
+<h1>Card Scanner</h1>
+<div class="pick">
+  <label class="btn">Take photo<input type="file" accept="image/*" capture="environment" id="cam"></label>
+  <label class="btn">Choose image<input type="file" accept="image/*" id="gal"></label>
+</div>
+<p id="status" role="status">Photograph one card, flat, in good light, filling the frame.</p>
+
+<section id="review" class="card" hidden>
+  <img id="preview" alt="Scanned card">
+  <div id="fields"></div>
+  <label class="f">All text read from the card<textarea id="raw" rows="5" readonly></textarea></label>
+  <p><button id="save">Save contact</button> <button class="alt" id="cancel">Discard</button></p>
+</section>
+
+<h2 id="count"></h2>
+<input id="search" placeholder="Search contacts" aria-label="Search contacts">
+<div id="list"></div>
+<p class="pick"><button id="export">Download CSV</button></p>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+<script>
+const KEYS=["name","title","company","phone","email","website","address","notes"];
+const $=id=>document.getElementById(id);
+const cap=s=>s[0].toUpperCase()+s.slice(1);
+let db=[],editing=null,worker=null,busy=false;
+try{db=JSON.parse(localStorage.getItem("cards"))||[]}catch(e){}
+
+KEYS.forEach(k=>{
+  const l=document.createElement("label");l.className="f";l.textContent=cap(k);
+  const i=document.createElement("input");i.id="f_"+k;l.append(i);$("fields").append(l);
+});
+
+function parse(text){
+  const lines=text.split("\n").map(s=>s.trim()).filter(s=>s.length>2);
+  const c={};
+  c.email=(text.match(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g)||[]).join("; ");
+  c.website=(text.replace(/\S+@\S+/g,"").match(/(https?:\/\/|www\.)[^\s,]+|\b[\w-]+\.(com|in|co\.in|net|org|io)\b/i)||[""])[0];
+  c.phone=(text.match(/\+?\d[\d ()\-.]{8,}\d/g)||[]).filter(p=>p.replace(/\D/g,"").length>=10).join("; ");
+  const titleRe=/\b(manager|director|engineer|founder|ceo|cto|president|executive|head|officer|consultant|proprietor|partner|lead|sales|marketing)\b/i;
+  const compRe=/\b(pvt|private|ltd|limited|llp|inc|technologies|solutions|industries|enterprises|systems|electronics|corporation|company|group)\b/i;
+  const addrRe=/\b(road|rd|street|floor|nagar|layout|phase|cross|main|sector|plot|area|building|bengaluru|bangalore|mumbai|delhi|chennai|pune|hyderabad|india)\b|\b\d{3}\s?\d{3}\b/i;
+  const plain=lines.filter(l=>!/@|www\.|http|\d{5}/i.test(l));
+  c.company=lines.find(l=>compRe.test(l)&&!/@|www\./i.test(l))||"";
+  c.title=plain.find(l=>titleRe.test(l)&&l!==c.company)||"";
+  c.address=lines.filter(l=>addrRe.test(l)&&l!==c.company&&!/@|www\./i.test(l)).join(", ");
+  c.name=plain.find(l=>l!==c.company&&l!==c.title&&!addrRe.test(l)&&/^[A-Za-z][A-Za-z .']+$/.test(l))||"";
+  return c;
+}
+
+async function prepare(file){
+  const img=await createImageBitmap(file,{imageOrientation:"from-image"});
+  const s=Math.min(2000/Math.max(img.width,img.height),2);
+  const cv=document.createElement("canvas");
+  cv.width=img.width*s;cv.height=img.height*s;
+  const x=cv.getContext("2d");
+  x.filter="grayscale(1) contrast(1.3)";
+  x.drawImage(img,0,0,cv.width,cv.height);
+  return cv;
+}
+
+async function scan(e){
+  const file=e.target.files[0];e.target.value="";
+  if(!file||busy)return;
+  busy=true;
+  $("status").textContent="Reading the card. The first scan downloads the reader, so it takes longer.";
+  try{
+    const cv=await prepare(file);
+    worker=worker||await Tesseract.createWorker("eng");
+    const {data}=await worker.recognize(cv);
+    show(parse(data.text),null);
+    $("preview").src=cv.toDataURL("image/jpeg",.7);$("preview").hidden=false;
+    $("raw").value=data.text;
+    $("status").textContent="Check each field, correct any mistakes, then save.";
+  }catch(err){
+    $("status").textContent="Could not read the card. Check your internet connection and try a JPG or PNG photo.";
+  }
+  busy=false;
+}
+
+function show(c,index){
+  editing=index;
+  KEYS.forEach(k=>$("f_"+k).value=c[k]||"");
+  $("review").hidden=false;
+}
+
+function store(){
+  try{localStorage.setItem("cards",JSON.stringify(db));return true}
+  catch(e){$("status").textContent="This browser could not save. Download the CSV before closing.";return false}
+}
+
+function render(){
+  const q=$("search").value.toLowerCase();
+  $("count").textContent=db.length+(db.length===1?" contact":" contacts");
+  $("list").textContent="";
+  db.forEach((c,i)=>{
+    if(!KEYS.some(k=>(c[k]||"").toLowerCase().includes(q)))return;
+    const d=document.createElement("div");d.className="card row";
+    const b=document.createElement("strong");b.textContent=c.name||c.company||"Unnamed";
+    const p=document.createElement("div");p.textContent=[c.title,c.company,c.phone,c.email].filter(Boolean).join(", ");
+    const ed=document.createElement("button");ed.className="alt";ed.textContent="Edit";
+    ed.onclick=()=>{show(c,i);$("preview").hidden=true;$("raw").value="";scrollTo(0,0)};
+    const del=document.createElement("button");del.className="alt";del.textContent="Delete";
+    del.onclick=()=>{
+      if(del.textContent==="Delete"){del.textContent="Tap again to delete";return}
+      db.splice(i,1);editing=null;$("review").hidden=true;store();render();
+    };
+    d.append(b,p,ed," ",del);$("list").append(d);
+  });
+}
+
+$("save").onclick=()=>{
+  const c={};KEYS.forEach(k=>c[k]=$("f_"+k).value.trim());
+  const dup=db.some((o,i)=>i!==editing&&((c.email&&o.email===c.email)||(c.phone&&o.phone===c.phone)));
+  if(editing===null)db.unshift(c);else db[editing]=c;
+  $("review").hidden=true;editing=null;
+  if(store())$("status").textContent=dup?"Saved. Another contact has the same phone or email.":"Saved.";
+  render();
+};
+$("cancel").onclick=()=>{$("review").hidden=true;editing=null};
+$("export").onclick=()=>{
+  if(!db.length){$("status").textContent="Scan a card first, then download.";return}
+  const cell=v=>'"'+String(v||"").replace(/^(?=[=@\t]|[+-](?![\d ]))/,"'").replace(/"/g,'""')+'"';
+  const csv=[KEYS.map(cap),...db.map(c=>KEYS.map(k=>c[k]))].map(r=>r.map(cell).join(",")).join("\r\n");
+  const a=document.createElement("a");
+  a.href=URL.createObjectURL(new Blob(["\ufeff"+csv],{type:"text/csv"}));
+  a.download="contacts.csv";a.click();
+};
+$("cam").onchange=$("gal").onchange=scan;
+$("search").oninput=render;
+render();
+</script>
+</body>
+</html>
